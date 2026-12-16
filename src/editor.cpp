@@ -115,13 +115,13 @@ EdPos CodeEditor::clampPos(EdPos p) const {
 }
 int CodeEditor::vcol(int line, int col) const {
   const std::u32string& l = lines_[line]; int v = 0;
-  for (int i = 0; i < col && i < (int) l.size(); i++) v = l[i] == '\t' ? (v / TAB + 1) * TAB : v + 1;
+  for (int i = 0; i < col && i < (int) l.size(); i++) v = l[i] == '\t' ? (v / TAB + 1) * TAB : v + engine::uiCells(mono_, l[i]);
   return v;
 }
-int CodeEditor::colFromVcol(int line, int vc) const {
+int CodeEditor::colFromVcol(int line, float vc) const {
   const std::u32string& l = lines_[line]; int v = 0;
   for (int i = 0; i < (int) l.size(); i++) {
-    int nv = l[i] == '\t' ? (v / TAB + 1) * TAB : v + 1;
+    int nv = l[i] == '\t' ? (v / TAB + 1) * TAB : v + engine::uiCells(mono_, l[i]);
     if (vc < nv) return (vc - v) * 2 >= (nv - v) ? i + 1 : i;   // nearest edge
     v = nv;
   }
@@ -133,7 +133,7 @@ EdPos CodeEditor::posAt(float x, float y) const {
   if (p.line < 0) return { 0, 0 };
   if (p.line >= (int) lines_.size()) { p.line = (int) lines_.size() - 1; p.col = (int) lines_[p.line].size(); return p; }
   float vx = (x - textX_ + scrollX_) / cw_;
-  p.col = colFromVcol(p.line, (int) std::floor(vx + 0.5f));
+  p.col = colFromVcol(p.line, vx);
   return p;
 }
 std::u32string CodeEditor::getRange(EdPos a, EdPos b) const {
@@ -632,7 +632,7 @@ bool CodeEditor::key(int vk, bool ctrl, bool shift, bool alt) {
       EdPos p;
       if (nl < 0) p = { 0, 0 };
       else if (nl >= (int) lines_.size()) p = { (int) lines_.size() - 1, (int) lines_.back().size() };
-      else p = { nl, colFromVcol(nl, goalVcol_) };
+      else p = { nl, colFromVcol(nl, (float) goalVcol_) };
       int g = goalVcol_; moveTo(p, shift); goalVcol_ = g;
       if (n > 1) targetY_ = std::max(0.f, std::min(targetY_ + dir * n * lh_, maxScrollY()));
       return true;
@@ -847,7 +847,7 @@ void CodeEditor::draw(float x, float y, float w, float h, bool focused) {
     A->textFont(mono_, fontSize_); A->textAlign(LEFT, CENTER);
     float cy = ly + lh_ / 2;
     int pos = 0; size_t si = 0;
-    int startCol = colFromVcol(l, (int) (scrollX_ / cw_) - 1), endCol = colFromVcol(l, (int) ((scrollX_ + (textRight - textX_)) / cw_) + 2);
+    int startCol = colFromVcol(l, std::floor(scrollX_ / cw_) - 1), endCol = colFromVcol(l, std::floor((scrollX_ + (textRight - textX_)) / cw_) + 2);
     while (pos < (int) s.size()) {
       int segEnd = (int) s.size(); color col = E_TEXT;
       while (si < spans.size() && spans[si].b <= pos) si++;
@@ -857,7 +857,11 @@ void CodeEditor::draw(float x, float y, float w, float h, bool focused) {
         A->fill(col);
         bool ascii = true; for (int i = a; i < b; i++) if (s[i] >= 0x80 || s[i] == '\t') ascii = false;
         if (ascii) A->text(u8(s, a, b).c_str(), textX_ + vcol(l, a) * cw_ - scrollX_, cy);
-        else for (int i = a; i < b; i++) if (s[i] != '\t' && s[i] != ' ') A->text(u8(s, i, i + 1).c_str(), textX_ + vcol(l, i) * cw_ - scrollX_, cy);
+        else for (int i = a; i < b; i++) if (s[i] != '\t' && s[i] != ' ') {
+          std::string ch = u8(s, i, i + 1);
+          float gap = s[i] < 0x80 ? 0 : (engine::uiCells(mono_, s[i]) * cw_ - A->textWidth(ch.c_str())) / 2;   // wide characters sit in the middle of their two columns
+          A->text(ch.c_str(), textX_ + vcol(l, i) * cw_ + gap - scrollX_, cy);
+        }
       }
       pos = segEnd;
     }

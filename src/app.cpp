@@ -1132,12 +1132,19 @@ static std::string conMessage(const ConsoleLine& c) {
   }
   return c.text;
 }
-// splits a line into pieces of at most n characters (UTF-8 aware), preferring to break at spaces
+// splits a line into pieces of at most n columns (UTF-8 aware; Japanese etc. take two), preferring to break at spaces
 static std::vector<std::string> conWrap(const std::string& t, int n) {
   std::vector<std::string> out; size_t start = 0;
   while (start < t.size()) {
     size_t i = start, space = std::string::npos; int count = 0;
-    while (i < t.size() && count < n) { if (t[i] == ' ') space = i; i++; while (i < t.size() && (t[i] & 0xC0) == 0x80) i++; count++; }
+    while (i < t.size() && count < n) {
+      if (t[i] == ' ') space = i;
+      unsigned char b = t[i]; uint32_t cp = b < 0x80 ? b : b < 0xE0 ? b & 31 : b < 0xF0 ? b & 15 : b & 7;
+      size_t e = i + 1; while (e < t.size() && (t[e] & 0xC0) == 0x80) cp = cp << 6 | (t[e++] & 63);
+      int cells = engine::uiCells(F_MONO, cp);
+      if (count && count + cells > n) break;
+      count += cells; i = e;
+    }
     if (i < t.size() && space != std::string::npos && space > start + (i - start) / 2) i = space + 1;
     out.push_back(t.substr(start, i - start)); start = i;
   }

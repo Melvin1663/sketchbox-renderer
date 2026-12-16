@@ -364,10 +364,52 @@ static void decodeUtf8(const char* s, std::vector<uint32_t>& out) {
   }
 }
 
+// The app's own text (code, console, names) borrows characters its fonts lack from fonts that come with Windows.
+// Only between saveStyle() and restoreStyle(): text drawn by a sketch uses the sketch's font and nothing else.
+static bool s_drawingUi = false;
+static const std::vector<std::unique_ptr<Font>>& uiFallbacks() {
+  static std::vector<std::unique_ptr<Font>> fonts;
+  static bool tried = false;
+  if (tried) return fonts;
+  tried = true;   // loaded on first use: most sketches never need them
+  std::vector<const char*> names = { "Yu Gothic Medium", "Microsoft YaHei", "Microsoft JhengHei", "Malgun Gothic", "MS Gothic", "Segoe UI Symbol" };
+  // the same character is drawn differently per language, so the user's own language goes first
+  LANGID lang = GetUserDefaultUILanguage();
+  int own = PRIMARYLANGID(lang) == LANG_KOREAN ? 3 : PRIMARYLANGID(lang) != LANG_CHINESE ? 0 :
+            SUBLANGID(lang) == SUBLANG_CHINESE_SIMPLIFIED || SUBLANGID(lang) == SUBLANG_CHINESE_SINGAPORE ? 1 : 2;
+  std::rotate(names.begin(), names.begin() + own, names.begin() + own + 1);
+  for (const char* n : names) {
+    std::string file = systemFontFile(n);
+    auto f = std::make_unique<Font>();
+    if (!file.empty() && f->load(file)) fonts.push_back(std::move(f));
+  }
+  return fonts;
+}
+
+struct Glyph { int fontId; Font* font; int index; };
+static Glyph findGlyph(int fontId, Font* f, uint32_t c, bool ui) {
+  int g = f->glyphIndex(c);
+  if (g || !ui || c < 0x80) return { fontId, f, g };
+  const auto& more = uiFallbacks();
+  for (size_t i = 0; i < more.size(); i++) if (int m = more[i]->glyphIndex(c)) return { -2 - (int) i, more[i].get(), m };   // ids below -1 never clash with s_fonts
+  return { fontId, f, g };
+}
+
 static float measure(Font* f, const std::vector<uint32_t>& cps, float size) {
   double w = 0;
-  for (uint32_t c : cps) w += f->advance(f->glyphIndex(c), size);
+  for (uint32_t c : cps) { Glyph g = findGlyph(s_st.font, f, c, s_drawingUi); w += g.font->advance(g.index, size); }
   return (float) w;
+}
+
+int uiCells(PFont mono, uint32_t cp) {
+  Font* f = cp < 0x80 ? nullptr : fontOf(mono.id); if (!f) return 1;
+  static std::unordered_map<uint64_t, int> known;
+  auto at = known.emplace((uint64_t) mono.id << 32 | cp, 1);
+  if (at.second) {
+    Glyph g = findGlyph(mono.id, f, cp, true);
+    if (g.font->advance(g.index, 100) > f->advance(f->glyphIndex('M'), 100) * 1.25f) at.first->second = 2;
+  }
+  return at.first->second;
 }
 
 static const GlyphSlot& glyphSlot(int fontId, Font* f, int glyph, float size, int px, int py) {
@@ -530,12 +572,12 @@ static void a_text(const char* s, float x, float y) {
   else if (s_st.alignV == BOTTOM) y -= f->descentRatio * size;
   double pen = 0;
   for (uint32_t c : s_cps) {
-    int g = f->glyphIndex(c);
+    Glyph g = findGlyph(s_st.font, f, c, s_drawingUi);
     float gx = x + (float) pen;
-    pen += f->advance(g, size);
+    pen += g.font->advance(g.index, size);
     int ex = (int) std::lround(gx * PHASES), ey = (int) std::lround(y * PHASES);
     int ix = (int) std::floor((double) ex / PHASES), iy = (int) std::floor((double) ey / PHASES);
-    const GlyphSlot& gs = glyphSlot(s_st.font, f, g, size, ex - ix * PHASES, ey - iy * PHASES);
+    const GlyphSlot& gs = glyphSlot(g.fontId, g.font, g.index, size, ex - ix * PHASES, ey - iy * PHASES);
     if (gs.blank) continue;
     int X = ix + gs.ox, Y = iy + gs.oy;
     Instance& in = push((float) X, (float) Y, (float) (X + gs.slot.w), (float) (Y + gs.slot.h), s_st.fill, 5);
@@ -745,8 +787,8 @@ void resetForSketch() {
   s_st = Style(); s_len = 600; s_fps = 60; s_density = 1;
 }
 static Style s_saved;
-void saveStyle() { s_saved = s_st; s_st = Style(); }
-void restoreStyle() { s_st = s_saved; }
+void saveStyle() { s_saved = s_st; s_st = Style(); s_drawingUi = true; }
+void restoreStyle() { s_st = s_saved; s_drawingUi = false; }
 void targetCanvas() { flush(); s_tfbo = s_fbo; s_tw = s_w; s_th = s_h; s_k = (float) s_density; }
 void targetWindow(int w, int h) { flush(); s_tfbo = 0; s_tw = std::max(1, w); s_th = std::max(1, h); s_k = 1; }
 void drawCanvas(float x0, float y0, float x1, float y1) {
