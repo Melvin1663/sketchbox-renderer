@@ -86,7 +86,7 @@ class CodeEditor {
   EdPos selEnd() const { return cur_ < anchor_ ? anchor_ : cur_; }
   EdPos clampPos(EdPos p) const;
   int vcol(int line, int col) const;
-  int colFromVcol(int line, int vc) const;
+  int colFromVcol(int line, float vc) const;
   EdPos posAt(float x, float y) const;
   std::u32string getRange(EdPos a, EdPos b) const;
   EdPos replaceRange(EdPos a, EdPos b, const std::u32string& t);

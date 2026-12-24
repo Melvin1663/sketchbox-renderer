@@ -27,6 +27,7 @@ std::string takeErrors();
 void markHostResources();                     // fonts/images loaded so far belong to the app and survive resetForSketch()
 void saveStyle();                             // store the sketch's style and start from defaults (for drawing the UI)
 void restoreStyle();
+int uiCells(PFont mono, uint32_t cp);         // columns a character takes in the app's monospaced text: 2 for Chinese, Japanese, Korean, ...
 void targetCanvas();                          // draw into the sketch canvas (default)
 void targetWindow(int w, int h);              // draw into the window's back buffer
 void drawCanvas(float x0, float y0, float x1, float y1);   // the canvas, scaled into this rectangle

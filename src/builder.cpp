@@ -39,6 +39,16 @@ static int run(const std::string& cmdline, const char* env, const std::string& c
   return (int) code;
 }
 
+// The compiler writes in the console's code page (932 on a Japanese PC, for example); the app works in UTF-8.
+static std::string toUtf8(const std::string& s) {
+  if (s.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int) s.size(), nullptr, 0) > 0) return s;
+  std::wstring w(s.size(), L'\0');
+  w.resize(MultiByteToWideChar(CP_OEMCP, 0, s.c_str(), (int) s.size(), &w[0], (int) w.size()));
+  std::string o(w.size() * 3, '\0');
+  o.resize(WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), &o[0], (int) o.size(), nullptr, nullptr));
+  return o;
+}
+
 static bool exists(const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 static void findCompiler() {
@@ -128,8 +138,10 @@ void start(const std::string& cpp, const std::string& outDir, int serial) {
     while (a < out.size()) {
       size_t b = out.find('\n', a); if (b == std::string::npos) b = out.size();
       std::string ln = out.substr(a, b - a); if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-      // skip noise: the echoed file name and "Creating library" lines
-      if (!ln.empty() && ln.find("Creating library") == std::string::npos && ln.find(".cpp") != ln.size() - 4) r.lines.push_back(ln);
+      ln = toUtf8(ln);
+      // skip noise: the echoed file name and "Creating library x.lib and object x.exp" (worded differently per language)
+      bool creating = ln.find(".lib") != std::string::npos && ln.find(".exp") != std::string::npos;
+      if (!ln.empty() && !creating && ln.find(".cpp") != ln.size() - 4) r.lines.push_back(ln);
       else if (!ln.empty() && ln.find("error") != std::string::npos) r.lines.push_back(ln);
       a = b + 1;
     }
