@@ -348,11 +348,109 @@ bool CodeEditor::goToDefinition(const std::u32string& word) {
   return false;
 }
 
+// ---------------------------------------------------------------- clipboard
+#ifdef EDITOR_TEST   // tests use their own clipboard, never the user's
+std::u32string g_testClip;
+static void setClipboard(const std::u32string& t) { g_testClip = t; }
+static std::u32string getClipboard() { return g_testClip; }
+#else
+static void setClipboard(const std::u32string& t) {
+  std::wstring w;
+  for (uint32_t c : t) {
+    if (c == '\n') { w += L"\r\n"; continue; }
+    if (c >= 0x10000) { c -= 0x10000; w += (wchar_t) (0xD800 + (c >> 10)); w += (wchar_t) (0xDC00 + (c & 0x3FF)); } else w += (wchar_t) c;
+  }
+  if (!OpenClipboard(nullptr)) return;
+  EmptyClipboard();
+  HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+  if (g) { memcpy(GlobalLock(g), w.c_str(), (w.size() + 1) * sizeof(wchar_t)); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
+  CloseClipboard();
+}
+static std::u32string getClipboard() {
+  std::u32string t;
+  if (!OpenClipboard(nullptr)) return t;
+  if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+    const wchar_t* w = (const wchar_t*) GlobalLock(h);
+    for (size_t i = 0; w && w[i]; i++) {
+      uint32_t c = w[i];
+      if (c >= 0xD800 && c < 0xDC00 && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00); i++; }
+      if (c != '\r') t.push_back(c);
+    }
+    GlobalUnlock(h);
+  }
+  CloseClipboard();
+  return t;
+}
+#endif
+
 // ---------------------------------------------------------------- find
 void CodeEditor::openFind() {
+  bool had = findFocused();   // pressed again inside the box: only select its text
   findOpen_ = true; findFocus_ = true;
-  if (hasSel() && selStart().line == selEnd().line) findText_ = getRange(selStart(), selEnd());
+  if (!had && hasSel() && selStart().line == selEnd().line) { findText_ = getRange(selStart(), selEnd()); fundo_.clear(); fredo_.clear(); }
+  fanchor_ = 0; fcur_ = (int) findText_.size(); ftyping_ = false;
   refreshFind(false, true);
+}
+void CodeEditor::findBox(float& x, float& y, float& w, float& h) const { w = 300 * S; h = 32 * S; x = X + Wd - w - 24 * S; y = Y + 8 * S; }
+int CodeEditor::findColAt(float x) {   // caret position nearest to x
+  float bx, by, bw, bh; findBox(bx, by, bw, bh);
+  if (!A) return 0;
+  A->textFont(mono_, fontSize_);
+  float rel = x - (bx + 12 * S) + fscroll_, prev = 0;
+  for (int i = 1; i <= (int) findText_.size(); i++) {
+    float w = A->textWidth(u8(findText_.substr(0, i)).c_str());
+    if (rel < (prev + w) / 2) return i - 1;
+    prev = w;
+  }
+  return (int) findText_.size();
+}
+void CodeEditor::findInsert(const std::u32string& t, bool typing) {   // replaces the selection
+  int a = std::min(fcur_, fanchor_), b = std::max(fcur_, fanchor_);
+  if (!typing || !ftyping_ || a != b) { fundo_.push_back({ findText_, fcur_, fanchor_ }); if (fundo_.size() > 200) fundo_.erase(fundo_.begin()); }   // a run of typing is one undo step
+  ftyping_ = typing; fredo_.clear();
+  findText_.replace(a, b - a, t);
+  fcur_ = fanchor_ = a + (int) t.size();
+  refreshFind(false, true);
+}
+bool CodeEditor::findKey(int vk, bool ctrl, bool shift) {   // everything is used up here, so no shortcut reaches the code behind the box
+  int n = (int) findText_.size(), a = std::min(fcur_, fanchor_), b = std::max(fcur_, fanchor_);
+  auto wordL = [&](int i) { while (i > 0 && !isWordCh(findText_[i - 1])) i--; while (i > 0 && isWordCh(findText_[i - 1])) i--; return i; };
+  auto wordR = [&](int i) { while (i < n && isWordCh(findText_[i])) i++; while (i < n && !isWordCh(findText_[i])) i++; return i; };
+  auto move = [&](int to) { fcur_ = to; if (!shift) fanchor_ = to; ftyping_ = false; };
+  auto erase = [&](int from, int to) { if (from == to) return; fanchor_ = from; fcur_ = to; findInsert(U"", false); };
+  auto swapState = [&](std::vector<FindSnap>& from, std::vector<FindSnap>& to) {
+    if (from.empty()) return;
+    to.push_back({ findText_, fcur_, fanchor_ }); FindSnap s = from.back(); from.pop_back();
+    findText_ = s.text; fcur_ = s.cur; fanchor_ = s.anchor; ftyping_ = false; refreshFind(false, true);
+  };
+  switch (vk) {
+    case VK_LEFT:  move(!shift && a != b && !ctrl ? a : ctrl ? wordL(fcur_) : std::max(0, fcur_ - 1)); return true;
+    case VK_RIGHT: move(!shift && a != b && !ctrl ? b : ctrl ? wordR(fcur_) : std::min(n, fcur_ + 1)); return true;
+    case VK_HOME:  move(0); return true;
+    case VK_END:   move(n); return true;
+    case VK_UP:    refreshFind(true, false); return true;   // previous / next match
+    case VK_DOWN:  refreshFind(true, true); return true;
+    case VK_BACK:  if (a != b) erase(a, b); else erase(ctrl ? wordL(a) : std::max(0, a - 1), a); return true;
+    case VK_DELETE:
+      if (shift && a != b) { setClipboard(findText_.substr(a, b - a)); erase(a, b); return true; }
+      if (a != b) erase(a, b); else erase(a, ctrl ? wordR(a) : std::min(n, a + 1)); return true;
+    case VK_INSERT:
+      if (ctrl && a != b) setClipboard(findText_.substr(a, b - a));
+      if (!shift) return true;
+      vk = 'V'; ctrl = true; break;
+  }
+  if (ctrl) switch (vk) {
+    case 'A': fanchor_ = 0; fcur_ = n; ftyping_ = false; break;
+    case 'C': if (a != b) setClipboard(findText_.substr(a, b - a)); break;
+    case 'X': if (a != b) { setClipboard(findText_.substr(a, b - a)); erase(a, b); } break;
+    case 'V': { std::u32string t = getClipboard(); size_t e = t.find(U'\n'); if (e != std::u32string::npos) t.resize(e);   // the box holds one line
+      for (auto& ch : t) if (ch == '\t') ch = ' ';
+      if (!t.empty()) findInsert(t, false); break; }
+    case 'Z': if (shift) swapState(fredo_, fundo_); else swapState(fundo_, fredo_); break;
+    case 'Y': swapState(fredo_, fundo_); break;
+    case 'F': openFind(); break;
+  }
+  return true;
 }
 void CodeEditor::refreshFind(bool jump, bool forward) {
   findHits_.clear();
@@ -382,17 +480,7 @@ void CodeEditor::refreshFind(bool jump, bool forward) {
 void CodeEditor::copySelection(bool cut) {
   std::u32string t; bool wholeLine = !hasSel();
   if (wholeLine) t = lines_[cur_.line] + U"\n"; else t = getRange(selStart(), selEnd());
-  std::wstring w;
-  for (uint32_t c : t) {
-    if (c == '\n') { w += L"\r\n"; continue; }
-    if (c >= 0x10000) { c -= 0x10000; w += (wchar_t) (0xD800 + (c >> 10)); w += (wchar_t) (0xDC00 + (c & 0x3FF)); } else w += (wchar_t) c;
-  }
-  if (OpenClipboard(nullptr)) {
-    EmptyClipboard();
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
-    if (g) { memcpy(GlobalLock(g), w.c_str(), (w.size() + 1) * sizeof(wchar_t)); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
-    CloseClipboard();
-  }
+  setClipboard(t);
   if (cut) {
     pushUndo(0);
     if (wholeLine) {
@@ -403,19 +491,7 @@ void CodeEditor::copySelection(bool cut) {
   }
 }
 void CodeEditor::paste() {
-  if (!OpenClipboard(nullptr)) return;
-  HANDLE h = GetClipboardData(CF_UNICODETEXT);
-  std::u32string t;
-  if (h) {
-    const wchar_t* w = (const wchar_t*) GlobalLock(h);
-    for (size_t i = 0; w && w[i]; i++) {
-      uint32_t c = w[i];
-      if (c >= 0xD800 && c < 0xDC00 && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00); i++; }
-      if (c != '\r') t.push_back(c);
-    }
-    GlobalUnlock(h);
-  }
-  CloseClipboard();
+  std::u32string t = getClipboard();
   if (!t.empty()) insertText(t, 0);
 }
 void CodeEditor::indentLines(bool outdent) {
@@ -504,7 +580,12 @@ void CodeEditor::setDiagnostics(const std::map<int, std::string>& d) {
 
 // ---------------------------------------------------------------- input
 void CodeEditor::rightClick(float x, float y) {
-  lastActivity_ = nowSec(); findFocus_ = false;
+  lastActivity_ = nowSec();
+  if (findOpen_) {
+    float fx, fy, fw, fh; findBox(fx, fy, fw, fh);
+    findFocus_ = x >= fx && x < fx + fw && y >= fy && y < fy + fh;
+    if (findFocus_) { int i = findColAt(x); if (i < std::min(fcur_, fanchor_) || i > std::max(fcur_, fanchor_)) fcur_ = fanchor_ = i; ftyping_ = false; return; }
+  }
   EdPos p = posAt(std::max(x, textX_), y);
   if (hasSel() && !(p < selStart()) && !(selEnd() < p)) return;
   cur_ = anchor_ = p; goalVcol_ = -1; lastEditKind_ = 0;
@@ -514,9 +595,20 @@ void CodeEditor::mouseDown(float x, float y, bool shift, bool ctrl) {
   lastActivity_ = nowSec();
   mx_ = x; my_ = y;   // the drag auto-scroll reads these
   if (findOpen_) {   // the find box takes the keyboard when clicked; the text takes it back
-    float fw = 300 * S, fh = 32 * S, fx = X + Wd - fw - 24 * S, fy = Y + 8 * S;
+    float fx, fy, fw, fh; findBox(fx, fy, fw, fh);
     findFocus_ = x >= fx && x < fx + fw && y >= fy && y < fy + fh;
-    if (findFocus_) return;
+    if (findFocus_) {
+      double t = nowSec(); int i = findColAt(x);
+      clickCount_ = t - lastClickTime_ < GetDoubleClickTime() / 1000.0 && std::fabs(x - lastClickX_) < 4 * S && std::fabs(y - lastClickY_) < 4 * S ? clickCount_ % 3 + 1 : 1;
+      lastClickTime_ = t; lastClickX_ = x; lastClickY_ = y; ftyping_ = false;
+      if (clickCount_ == 1) { fcur_ = i; if (!shift) fanchor_ = i; findDrag_ = true; }
+      else if (clickCount_ == 2) {   // the word under the mouse
+        int a = i, b = i, n = (int) findText_.size();
+        while (a > 0 && isWordCh(findText_[a - 1])) a--; while (b < n && isWordCh(findText_[b])) b++;
+        fanchor_ = a; fcur_ = b;
+      } else { fanchor_ = 0; fcur_ = (int) findText_.size(); }
+      return;
+    }
   }
   // scrollbar
   float sbX = X + Wd - 12 * S;
@@ -553,6 +645,7 @@ void CodeEditor::mouseDown(float x, float y, bool shift, bool ctrl) {
 }
 void CodeEditor::mouseMove(float x, float y, bool ctrl) {
   mx_ = x; my_ = y; ctrlHeld_ = ctrl;
+  if (findDrag_) { fcur_ = findColAt(x); lastActivity_ = nowSec(); return; }
   if (dragScroll_) {
     float content = maxScrollY() + Ht, thumbH = std::max(30 * S, Ht * Ht / content);
     float t = (y - Y - dragGrab_) / std::max(1.f, Ht - thumbH);
@@ -573,7 +666,7 @@ void CodeEditor::mouseMove(float x, float y, bool ctrl) {
   EdPos hp = (x >= textX_ && contains(x, y)) ? posAt(x, y) : EdPos{ -1, -1 };
   if (hp != hoverPos_) { hoverPos_ = hp; hoverSince_ = nowSec(); }
 }
-void CodeEditor::mouseUp() { drag_ = false; dragScroll_ = false; }
+void CodeEditor::mouseUp() { drag_ = false; dragScroll_ = false; findDrag_ = false; }
 void CodeEditor::wheel(float notches, bool horizontal) {
   if (horizontal) targetX_ = std::max(0.f, targetX_ - notches * cw_ * 8);
   else targetY_ = std::max(0.f, std::min(targetY_ - notches * lh_ * 3, maxScrollY()));
@@ -583,13 +676,9 @@ void CodeEditor::wheel(float notches, bool horizontal) {
 bool CodeEditor::key(int vk, bool ctrl, bool shift, bool alt) {
   lastActivity_ = nowSec();
   if (findOpen_) {
-    if (vk == VK_ESCAPE) { findOpen_ = false; return true; }
+    if (vk == VK_ESCAPE) { findOpen_ = false; findDrag_ = false; return true; }
     if ((vk == VK_RETURN && findFocus_) || vk == VK_F3) { refreshFind(true, !shift); return true; }
-    if (vk == VK_BACK && findFocus_) { if (!findText_.empty()) findText_.pop_back(); refreshFind(false, true); return true; }
-    if (findFocus_ && ctrl && vk == 'V') {
-      if (OpenClipboard(nullptr)) { HANDLE h = GetClipboardData(CF_UNICODETEXT); if (h) { const wchar_t* w = (const wchar_t*) GlobalLock(h); for (size_t i = 0; w && w[i] && w[i] != '\r' && w[i] != '\n'; i++) findText_.push_back(w[i]); GlobalUnlock(h); } CloseClipboard(); }
-      refreshFind(false, true); return true;
-    }
+    if (findFocus_) return alt ? false : findKey(vk, ctrl, shift);   // Alt+F4 and friends stay Windows' business
   }
   if (vk == VK_F3) { if (!findText_.empty()) { findOpen_ = true; refreshFind(true, !shift); } return true; }
   const std::u32string& line = lines_[cur_.line];
@@ -729,7 +818,7 @@ bool CodeEditor::key(int vk, bool ctrl, bool shift, bool alt) {
 void CodeEditor::chr(uint32_t c) {
   lastActivity_ = nowSec();
   if (c < 32 || c == 127) return;   // Enter, Tab, Backspace and Ctrl+letters come through key()
-  if (findOpen_ && findFocus_) { findText_.push_back(c); refreshFind(false, true); return; }
+  if (findOpen_ && findFocus_) { findInsert(std::u32string(1, c), true); return; }
   const std::u32string& l = lines_[cur_.line];
   uint32_t next = cur_.col < (int) l.size() ? l[cur_.col] : 0;
   // type over a closing bracket or quote that is already there
@@ -765,6 +854,7 @@ bool CodeEditor::needsFrames() const {
 
 HCURSOR CodeEditor::cursorAt(float x, float y, bool ctrl) const {
   if (!contains(x, y) || x >= X + Wd - 12 * S || x < textX_ - 4 * S) return LoadCursor(nullptr, IDC_ARROW);
+  if (findOpen_) { float fx, fy, fw, fh; findBox(fx, fy, fw, fh); if (x >= fx && x < fx + fw && y >= fy && y < fy + fh) ctrl = false; }
   if (ctrl) { int a, b; if (wordAt(posAt(x, y), a, b)) return LoadCursor(nullptr, IDC_HAND); }
   return LoadCursor(nullptr, IDC_IBEAM);
 }
@@ -904,19 +994,27 @@ void CodeEditor::draw(float x, float y, float w, float h, bool focused) {
   }
   // find bar
   if (findOpen_) {
-    float fw = 300 * S, fh = 32 * S, fx = X + Wd - fw - 24 * S, fy = Y + 8 * S;
-    A->fill(0xFF070B14); A->rect(fx - 1, fy - 1, fw + 2, fh + 2, 7 * S, 7 * S, 7 * S, 7 * S);
+    float fx, fy, fw, fh; findBox(fx, fy, fw, fh);
+    bool on = findFocus_ && focused;
+    A->fill(on ? 0xFF3B6FD4 : 0xFF070B14); A->rect(fx - 1, fy - 1, fw + 2, fh + 2, 7 * S, 7 * S, 7 * S, 7 * S);
     A->fill(0xFF1B2640); A->rect(fx, fy, fw, fh, 6 * S, 6 * S, 6 * S, 6 * S);
-    A->textFont(mono_, fontSize_); A->textAlign(LEFT, CENTER);
-    std::string q = u8(findText_);
-    A->fill(findText_.empty() ? 0xFF6A6A6A : E_TEXT);
-    A->text(findText_.empty() ? "Find" : q.c_str(), fx + 12 * S, fy + fh / 2);
-    float qw = findText_.empty() ? 0 : A->textWidth(q.c_str());
-    if (std::fmod(t, 1.0) < 0.6) { A->fill(E_CARET); A->rect(fx + 12 * S + qw + 1, fy + 8 * S, 1.5f * S, fh - 16 * S, 0, 0, 0, 0); }
     char info[48];
     if (findText_.empty()) info[0] = 0; else if (findHits_.empty()) snprintf(info, sizeof(info), "No results"); else snprintf(info, sizeof(info), "%d of %d", findIndex_ + 1, (int) findHits_.size());
     A->textFont(ui_, 12 * S); A->textAlign(RIGHT, CENTER); A->fill(findHits_.empty() && !findText_.empty() ? 0xFFF85149 : 0xFF9A9A9A);
     A->text(info, fx + fw - 12 * S, fy + fh / 2);
+    float room = fw - 24 * S - (info[0] ? A->textWidth(info) + 12 * S : 0);
+    A->textFont(mono_, fontSize_); A->textAlign(LEFT, CENTER);
+    auto upTo = [&](int i) { return i <= 0 ? 0.f : A->textWidth(u8(findText_.substr(0, i)).c_str()); };
+    float cx = upTo(fcur_), full = upTo((int) findText_.size()), tx = fx + 12 * S;
+    if (cx - fscroll_ > room - 2 * S) fscroll_ = cx - room + 2 * S;   // long text scrolls with the caret
+    if (cx < fscroll_) fscroll_ = cx;
+    fscroll_ = std::max(0.f, std::min(fscroll_, full - room + 2 * S));
+    A->clip(tx - 1 * S, fy, room + 2 * S, fh);
+    if (fcur_ != fanchor_) { float sa = upTo(std::min(fcur_, fanchor_)), sb = upTo(std::max(fcur_, fanchor_)); A->fill(on ? 0xFF2F5CB0 : 0xFF33415F); A->rect(tx + sa - fscroll_, fy + 6 * S, sb - sa, fh - 12 * S, 2 * S, 2 * S, 2 * S, 2 * S); }
+    A->fill(findText_.empty() ? 0xFF6A6A6A : E_TEXT);
+    A->text(findText_.empty() ? "Find" : u8(findText_).c_str(), tx - fscroll_, fy + fh / 2);
+    if (on && std::fmod(t - lastActivity_, 1.0) < 0.6) { A->fill(E_CARET); A->rect(tx + cx - fscroll_, fy + 8 * S, 1.5f * S, fh - 16 * S, 0, 0, 0, 0); }
+    A->clip(X, Y, Wd, Ht);
   }
   A->clip(0, 0, 0, 0);
   // hover help: compile error, or a sketch function's signature

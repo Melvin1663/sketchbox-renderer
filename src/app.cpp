@@ -795,6 +795,14 @@ static void editorMenu() {
   g_edFocus = true;
   bool sel = g_ed.hasSelection(), clip = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
   auto key = [](int vk, bool shift) { return [vk, shift] { g_ed.key(vk, true, shift, false); }; };
+  if (g_ed.findFocused()) {   // right click in the find box
+    popupMenu({
+      { L"Undo\tCtrl+Z", key('Z', false) }, { L"Redo\tCtrl+Y", key('Y', false) }, { nullptr },
+      { L"Cut\tCtrl+X", key('X', false), sel }, { L"Copy\tCtrl+C", key('C', false), sel }, { L"Paste\tCtrl+V", key('V', false), clip },
+      { L"Select all\tCtrl+A", key('A', false), !g_ed.findText().empty() },
+    });
+    return;
+  }
   float x = g_mx, y = g_my;
   popupMenu({
     { L"Undo\tCtrl+Z", key('Z', false) }, { L"Redo\tCtrl+Y", key('Y', false) }, { nullptr },

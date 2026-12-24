@@ -79,6 +79,7 @@ Line numbers, smooth scrolling, a draggable scrollbar (with markers for errors, 
 | Ctrl+click | Jump to the definition of a variable or function |
 | Double / triple click | Select word / line (drag to extend) |
 | Ctrl+F, Enter / Shift+Enter, F3, Esc | Find, next / previous, close |
+| In the find box: Ctrl+A / C / X / V / Z / Y, Shift+arrows, mouse, Up / Down | Edit the search text like any text field, previous / next match |
 | Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) | Undo / redo |
 | Ctrl+D | Duplicate line or selection |
 | Ctrl+Shift+K, Shift+Del | Delete line |

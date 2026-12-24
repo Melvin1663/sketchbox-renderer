@@ -41,8 +41,10 @@ class CodeEditor {
   int lineCount() const { return (int) lines_.size(); }
   void openFind();
   void rightClick(float x, float y);                  // moves the caret there unless the click is on the selection
-  bool hasSelection() const { return hasSel(); }
+  bool hasSelection() const { return findFocused() ? fcur_ != fanchor_ : hasSel(); }   // of the field that has the keyboard
   bool findOpen() const { return findOpen_; }
+  bool findFocused() const { return findOpen_ && findFocus_; }
+  const std::u32string& findText() const { return findText_; }
 
  private:
   struct Snap { std::vector<std::u32string> lines; EdPos cur, anchor; };
@@ -74,6 +76,9 @@ class CodeEditor {
   std::map<std::u32string, std::vector<std::string>> apiHelp_;
   // find
   bool findOpen_ = false, findFocus_ = false; std::u32string findText_; std::vector<EdPos> findHits_; int findIndex_ = -1;
+  int fcur_ = 0, fanchor_ = 0; bool findDrag_ = false; float fscroll_ = 0;   // caret, other end of the selection, text scroll of the find box
+  struct FindSnap { std::u32string text; int cur, anchor; };
+  std::vector<FindSnap> fundo_, fredo_; bool ftyping_ = false;
 
   // helpers
   bool hasSel() const { return cur_ != anchor_; }
@@ -98,6 +103,10 @@ class CodeEditor {
   bool findMatchingBracket(EdPos& open, EdPos& close) const;
   bool goToDefinition(const std::u32string& word);
   void refreshFind(bool jump, bool forward);
+  void findBox(float& x, float& y, float& w, float& h) const;
+  int findColAt(float x);
+  void findInsert(const std::u32string& t, bool typing);
+  bool findKey(int vk, bool ctrl, bool shift);
   void copySelection(bool cut);
   void paste();
   void indentLines(bool outdent);
