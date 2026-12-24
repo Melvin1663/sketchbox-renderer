@@ -395,14 +395,16 @@ void CodeEditor::findBox(float& x, float& y, float& w, float& h) const { w = 300
 int CodeEditor::findColAt(float x) {   // caret position nearest to x
   float bx, by, bw, bh; findBox(bx, by, bw, bh);
   if (!A) return 0;
+  engine::saveStyle();   // called on mouse input: the sketch's own font and size must stay as they are
   A->textFont(mono_, fontSize_);
-  float rel = x - (bx + 12 * S) + fscroll_, prev = 0;
+  float rel = x - (bx + 12 * S) + fscroll_, prev = 0; int at = (int) findText_.size();
   for (int i = 1; i <= (int) findText_.size(); i++) {
     float w = A->textWidth(u8(findText_.substr(0, i)).c_str());
-    if (rel < (prev + w) / 2) return i - 1;
+    if (rel < (prev + w) / 2) { at = i - 1; break; }
     prev = w;
   }
-  return (int) findText_.size();
+  engine::restoreStyle();
+  return at;
 }
 void CodeEditor::findInsert(const std::u32string& t, bool typing) {   // replaces the selection
   int a = std::min(fcur_, fanchor_), b = std::max(fcur_, fanchor_);
