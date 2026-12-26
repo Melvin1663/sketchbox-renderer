@@ -3,6 +3,7 @@ build/
 sketches/*/.build/
 last_sketch.txt
 export.txt
+sidebar.txt
 *.obj
 *.exe
 *.dll

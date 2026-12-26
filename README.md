@@ -26,6 +26,9 @@ bin\Sketchbox.exe
 | Ctrl+S | Save, rebuild, keep the current frame |
 | Ctrl+E | Export video |
 | Ctrl+N | New sketch |
+| Ctrl+P | Find a sketch |
+| Ctrl+Page Up / Page Down | Previous / next sketch in the list |
+| F2 | Rename the sketch |
 | Space | Play / pause (when the preview has focus) |
 | Left / Right | One frame back / forward |
 | Home / End | First / last frame |
@@ -70,6 +73,13 @@ Colours are `0xAARRGGBB` (`hexColor(0x4F8CFF)`, `color4(r,g,b,a)`, `gray(v)`).
 
 ## Install
 Run `build.bat`, then `powershell -ExecutionPolicy Bypass -File install.ps1` to add Sketchbox to the Start menu and the desktop (`-Uninstall` removes both). The icon comes from `assets/icon.svg`; `assets/sketchbox.ico` and the PNGs are rendered from it (headless Edge, then Pillow).
+
+## Sketch list
+- **Sort** by name, date modified, last opened or date created, in either direction.
+- **Search** (Ctrl+P): words match in any order; Up / Down and Enter open a sketch, Esc clears.
+- **Pin** a sketch to the top with the star that appears on hover.
+- Sketches added, removed or changed outside the app show up by themselves.
+- Right-click a sketch to rename, duplicate, delete or show it in Explorer.
 
 ## Code editor
 Line numbers, smooth scrolling, a draggable scrollbar (with markers for errors, find hits and the cursor), syntax colours, matching brackets, highlighted occurrences of the word under the cursor, indent guides, auto-closing brackets and quotes, and compile errors marked on their lines (hover for the message). Hover a sketch function to see its signature.

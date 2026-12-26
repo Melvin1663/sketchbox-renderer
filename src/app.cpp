@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <functional>
 
 #pragma comment(lib, "user32.lib")
@@ -51,6 +52,8 @@ static bool writeFile(const std::string& p, const std::string& data) {
   FILE* f = nullptr; if (_wfopen_s(&f, W(p).c_str(), L"wb") || !f) return false;
   bool ok = fwrite(data.data(), 1, data.size(), f) == data.size(); fclose(f); return ok;
 }
+static uint64_t fileTime(const FILETIME& f) { return (uint64_t) f.dwHighDateTime << 32 | f.dwLowDateTime; }
+static uint64_t fileTimeNow() { FILETIME f; GetSystemTimeAsFileTime(&f); return fileTime(f); }
 static uint64_t mtime(const std::string& p) {
   WIN32_FILE_ATTRIBUTE_DATA d; if (!GetFileAttributesExW(W(p).c_str(), GetFileExInfoStandard, &d)) return 0;
   return (uint64_t) d.ftLastWriteTime.dwHighDateTime << 32 | d.ftLastWriteTime.dwLowDateTime;
@@ -86,7 +89,7 @@ struct Rect {
   float r() const { return x + w; }
   float b() const { return y + h; }
 };
-struct SketchInfo { std::string name, folder, cpp; };
+struct SketchInfo { std::string name, folder, cpp; uint64_t modified = 0, created = 0; };
 enum ConKind { CON_INFO, CON_OUTPUT, CON_WARN, CON_ERROR, CON_OK, CON_RUN };   // CON_RUN: the divider above each build
 struct ConsoleLine { std::string text; color col; int errLine; ConKind kind; int repeat; };
 
@@ -157,12 +160,46 @@ static int g_conJump = -1;                                // bring this line int
 static float g_conH = 150;                                // console height in unscaled pixels (drag its top edge)
 static float g_zoom = 0, g_panX = 0, g_panY = 0;          // preview: screen pixels per video pixel (0 = fit)
 static double g_tlZoom = 1, g_tlStart = 0; static int g_tlFrame = -1;   // timeline zoom and first visible frame
-static int g_rename = -1; static std::wstring g_renameText;             // sketch being renamed in the list
+// One line of text with a caret, selection, clipboard and undo (sketch search and rename).
+struct TextBox {
+  std::wstring t; int c = 0, a = 0; float scroll = 0; const wchar_t* banned = L"";
+  std::vector<std::wstring> undo;
+  int lo() const { return std::min(c, a); }
+  int hi() const { return std::max(c, a); }
+  void set(const std::wstring& w) { t = w; a = 0; c = (int) t.size(); scroll = 0; undo.clear(); }   // all selected, ready to type over
+  void put(const std::wstring& w) {
+    std::wstring in; for (wchar_t ch : w) if (ch >= 32 && ch != 127 && !wcschr(banned, ch)) in += ch;
+    in = in.substr(0, std::max(0, 60 - (int) t.size() + hi() - lo()));
+    if (in.empty() && lo() == hi()) return;
+    undo.push_back(t); if (undo.size() > 100) undo.erase(undo.begin());
+    int at = lo(); t.replace(at, hi() - at, in); c = a = at + (int) in.size();
+  }
+  int word(int i, int d) const {
+    auto sep = [&](int k) { return t[k] == L' ' || t[k] == L'_' || t[k] == L'-'; };
+    if (d < 0) { while (i > 0 && sep(i - 1)) i--; while (i > 0 && !sep(i - 1)) i--; }
+    else { while (i < (int) t.size() && !sep(i)) i++; while (i < (int) t.size() && sep(i)) i++; }
+    return i;
+  }
+  void chr(uint32_t ch) {
+    if (ch == 8) { if (lo() == hi() && c > 0) a = c - 1; if (lo() != hi()) put(L""); }
+    else if (ch == 127) { if (lo() == hi()) a = word(c, -1); if (lo() != hi()) put(L""); }   // Ctrl+Backspace
+    else if (ch >= 32 && ch < 0x10000) put(std::wstring(1, (wchar_t) ch));
+  }
+  bool key(int k, bool ctrl, bool shift);
+};
+static int g_rename = -1; static TextBox g_renameBox; static Rect g_renameRect;   // sketch being renamed in the list
+// the sketch list: order, search and pins (order, pins and "last opened" are remembered in sidebar.txt)
+enum { SORT_NAME, SORT_MODIFIED, SORT_OPENED, SORT_CREATED };
+static int g_sort = SORT_NAME; static bool g_sortReverse = false;
+static std::set<std::string> g_pins; static std::map<std::string, uint64_t> g_opened;   // by sketch name
+static TextBox g_search; static bool g_searchFocus = false; static int g_searchPick = 0;   // picked row while searching with the keyboard
+static std::vector<int> g_view;                           // the rows shown, as indices into g_sketches
+static bool g_sideReveal = false, g_pickReveal = false; static double g_lastScan = 0;
 static bool g_dblclick = false;
 static bool g_showCode = true, g_showConsole = true; static float g_codeFrac = 0.42f;
 static float g_mx = -1, g_my = -1, g_downX = -1, g_downY = -1; static bool g_mdown = false, g_pressed = false, g_released = false, g_rclick = false;
 static float g_wheel = 0;
-static enum { DRAG_NONE, DRAG_SEEK, DRAG_SPLIT, DRAG_CON, DRAG_PAN, DRAG_TLBAR, DRAG_IN, DRAG_OUT, DRAG_HEAD, DRAG_QUALITY, DRAG_CONSEL, DRAG_CONBAR } g_drag = DRAG_NONE;
+static enum { DRAG_NONE, DRAG_SEEK, DRAG_SPLIT, DRAG_CON, DRAG_PAN, DRAG_TLBAR, DRAG_IN, DRAG_OUT, DRAG_HEAD, DRAG_QUALITY, DRAG_CONSEL, DRAG_CONBAR, DRAG_TEXT } g_drag = DRAG_NONE;
 static std::vector<Rect> g_titleHot;   // interactive rects in the title bar (for hit testing)
 static bool g_dirty = true;
 static HCURSOR g_cursor = nullptr;
@@ -190,7 +227,7 @@ static void runSketch(AfterBuild mode);
 static void saveEditor();
 static void exportStart();
 static void renameCommit();
-static void sketchMenu(int i); static void sidebarMenu(); static void previewMenu(); static void zoomMenu();
+static void sortMenu(); static void sketchMenu(int i); static void sidebarMenu(); static void previewMenu(); static void zoomMenu();
 static void timelineMenu(); static void consoleMenu(int line);
 static void clearPreviewState() { g_panX = g_panY = 0; g_tlZoom = 1; g_tlStart = 0; g_tlFrame = -1; }
 
@@ -233,13 +270,89 @@ static void scanSketches() {
         if (h2 == INVALID_HANDLE_VALUE) continue;
         cpp = folder + U(f2.cFileName); FindClose(h2);
       }
-      g_sketches.push_back({ name, folder, cpp });
+      // modified = the newest of the source and the files right inside data
+      uint64_t mod = mtime(cpp);
+      WIN32_FIND_DATAW f3; HANDLE h3 = FindFirstFileExW(W(folder + "data\\*").c_str(), FindExInfoBasic, &f3, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      if (h3 != INVALID_HANDLE_VALUE) {
+        do if (!(f3.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) mod = std::max(mod, fileTime(f3.ftLastWriteTime)); while (FindNextFileW(h3, &f3));
+        FindClose(h3);
+      }
+      g_sketches.push_back({ name, folder, cpp, mod, fileTime(fd.ftCreationTime) });
     } while (FindNextFileW(h, &fd));
     FindClose(h);
   }
   std::sort(g_sketches.begin(), g_sketches.end(), [](const SketchInfo& a, const SketchInfo& b) { return _stricmp(a.name.c_str(), b.name.c_str()) < 0; });
   g_open = -1;
   for (int i = 0; i < (int) g_sketches.size(); i++) if (g_sketches[i].folder == keep) g_open = i;
+}
+
+// Sketches added, removed or changed outside the app show up by themselves.
+static void autoScan() {
+  g_lastScan = now();
+  if (g_rename >= 0 || g_exporting || g_mdown) return;
+  if (g_open >= 0 && !fileExists(g_sketches[g_open].cpp)) return;   // being moved or replaced: keep what is open
+  auto old = g_sketches;
+  scanSketches();
+  bool same = old.size() == g_sketches.size();
+  for (size_t i = 0; same && i < old.size(); i++) same = old[i].name == g_sketches[i].name && old[i].cpp == g_sketches[i].cpp && old[i].modified == g_sketches[i].modified;
+  if (!same) g_dirty = true;
+}
+
+static bool noSettings() {   // automated tests leave the user's settings alone (SKETCHBOX_TEST=2: a copy with its own folder)
+  wchar_t v[8] = L""; return GetEnvironmentVariableW(L"SKETCHBOX_TEST", v, 8) > 0 && wcscmp(v, L"2") != 0;
+}
+static void saveSidebar() {
+  if (noSettings()) return;
+  std::string o = "sort\t" + std::to_string(g_sort) + "\t" + std::to_string(g_sortReverse) + "\n";
+  for (auto& p : g_pins) o += "pin\t" + p + "\n";
+  for (auto& p : g_opened) o += "opened\t" + p.first + "\t" + std::to_string(p.second) + "\n";
+  writeFile(g_root + "sidebar.txt", o);
+}
+static void loadSidebar() {
+  std::string s = readFile(g_root + "sidebar.txt");
+  for (size_t p = 0; p < s.size();) {
+    size_t e = s.find('\n', p); if (e == std::string::npos) e = s.size();
+    std::vector<std::string> f; std::string l = s.substr(p, e - p); p = e + 1;
+    if (!l.empty() && l.back() == '\r') l.pop_back();
+    for (size_t q = 0; q <= l.size();) { size_t t = l.find('\t', q); if (t == std::string::npos) t = l.size(); f.push_back(l.substr(q, t - q)); q = t + 1; }
+    if (f[0] == "sort" && f.size() > 2) { g_sort = std::max(0, std::min(3, atoi(f[1].c_str()))); g_sortReverse = f[2] == "1"; }
+    else if (f[0] == "pin" && f.size() > 1) g_pins.insert(f[1]);
+    else if (f[0] == "opened" && f.size() > 2) g_opened[f[1]] = _strtoui64(f[2].c_str(), nullptr, 10);
+  }
+}
+static uint64_t sortTime(const SketchInfo& s) {
+  if (g_sort == SORT_OPENED) { auto it = g_opened.find(s.name); return it == g_opened.end() ? 0 : it->second; }
+  return g_sort == SORT_MODIFIED ? s.modified : g_sort == SORT_CREATED ? s.created : 0;
+}
+static void updateView() {
+  auto lower = [](std::wstring w) { if (!w.empty()) CharLowerBuffW(&w[0], (DWORD) w.size()); for (auto& c : w) if (c == L'_' || c == L'-') c = L' '; return w; };
+  std::vector<std::wstring> words; std::wstring q = lower(g_search.t);   // every word has to appear, in any order
+  for (size_t p = 0; p < q.size();) { size_t e = q.find(L' ', p); if (e == std::wstring::npos) e = q.size(); if (e > p) words.push_back(q.substr(p, e - p)); p = e + 1; }
+  g_view.clear();
+  for (int i = 0; i < (int) g_sketches.size(); i++) {
+    std::wstring n = lower(W(g_sketches[i].name)); bool hit = true;
+    for (auto& w : words) hit = hit && n.find(w) != std::wstring::npos;
+    if (hit) g_view.push_back(i);
+  }
+  std::stable_sort(g_view.begin(), g_view.end(), [](int x, int y) {   // g_sketches is in name order already
+    bool px = g_pins.count(g_sketches[x].name) > 0, py = g_pins.count(g_sketches[y].name) > 0;
+    if (px != py) return px;
+    if (g_sort == SORT_NAME) return g_sortReverse ? x > y : x < y;
+    uint64_t a = sortTime(g_sketches[x]), b = sortTime(g_sketches[y]);
+    return g_sortReverse ? a < b : a > b;   // newest first
+  });
+  g_searchPick = std::max(0, std::min(g_searchPick, (int) g_view.size() - 1));
+}
+static void togglePin(const std::string& name) { if (!g_pins.erase(name)) g_pins.insert(name); saveSidebar(); g_dirty = true; }
+static std::string fmtAgo(uint64_t t) {
+  if (!t) return "";
+  uint64_t n = fileTimeNow(); long long m = n > t ? (long long) ((n - t) / 600000000ULL) : 0;
+  if (m < 1) return "now";
+  if (m < 60) return std::to_string(m) + "m";
+  if (m < 60 * 24) return std::to_string(m / 60) + "h";
+  if (m < 60 * 24 * 30) return std::to_string(m / 1440) + "d";
+  if (m < 60 * 24 * 365) return std::to_string(m / 43200) + "mo";
+  return std::to_string(m / 525600) + "y";
 }
 
 static const char* TEMPLATE =
@@ -300,7 +413,7 @@ static void saveEditor() {
 }
 
 static void editorGoToLine(int line) {
-  g_showCode = true; g_edFocus = true;
+  g_showCode = true; g_edFocus = true; g_searchFocus = false;
   g_ed.goToLine(line);
   g_dirty = true;
 }
@@ -481,7 +594,8 @@ static void openSketch(int idx, bool run) {
   if (g_exporting) return;
   if (g_editorDirty && g_open >= 0) saveEditor();
   if (g_open >= 0 && g_open != idx) stashCurrent(g_sketches[g_open].folder);
-  g_open = idx; clearPreviewState();
+  g_open = idx; clearPreviewState(); g_sideReveal = true;
+  g_opened[g_sketches[idx].name] = fileTimeNow(); saveSidebar();
   editorLoad(g_sketches[idx].cpp, false);
   g_ed.setDiagnostics({});
   SetWindowTextW(g_wnd, W("Sketchbox - " + g_sketches[idx].name).c_str());
@@ -648,6 +762,32 @@ static void copyText(const std::string& s) {
   if (g) { memcpy(GlobalLock(g), w.c_str(), (w.size() + 1) * sizeof(wchar_t)); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
   CloseClipboard();
 }
+static std::wstring pasteText() {
+  std::wstring w;
+  if (!OpenClipboard(g_wnd)) return w;
+  if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (const wchar_t* p = (const wchar_t*) GlobalLock(h)) { w = p; GlobalUnlock(h); }
+  CloseClipboard(); return w;
+}
+bool TextBox::key(int k, bool ctrl, bool shift) {
+  int n = (int) t.size();
+  auto go = [&](int to) { c = std::max(0, std::min(n, to)); if (!shift) a = c; };
+  bool sel = lo() != hi();
+  switch (k) {
+    case VK_LEFT: if (sel && !shift && !ctrl) go(lo()); else go(ctrl ? word(c, -1) : c - 1); return true;
+    case VK_RIGHT: if (sel && !shift && !ctrl) go(hi()); else go(ctrl ? word(c, 1) : c + 1); return true;
+    case VK_HOME: go(0); return true;
+    case VK_END: go(n); return true;
+    case VK_DELETE: if (!sel) a = ctrl ? word(c, 1) : std::min(n, c + 1); if (lo() != hi()) put(L""); return true;
+  }
+  if (!ctrl) return false;
+  switch (k) {
+    case 'A': a = 0; c = n; return true;
+    case 'C': case 'X': if (sel) { copyText(U(t.substr(lo(), hi() - lo()))); if (k == 'X') put(L""); } return true;
+    case 'V': { std::wstring w = pasteText(); if (!w.empty()) put(w); return true; }
+    case 'Z': if (!undo.empty()) { t = undo.back(); undo.pop_back(); c = a = (int) t.size(); } return true;
+  }
+  return false;
+}
 static void shellOpen(const std::string& p) { ShellExecuteW(nullptr, L"open", W(p).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 static std::string noSlash(std::string p) { while (!p.empty() && p.back() == '\\') p.pop_back(); return p; }
 static bool shellFileOp(UINT func, const std::string& from, const std::string& to, FILEOP_FLAGS flags) {
@@ -659,11 +799,15 @@ static std::string stemOf(const std::string& path) {
   std::string n = path.substr(path.find_last_of("\\/") + 1); size_t d = n.rfind('.'); return d == std::string::npos ? n : n.substr(0, d);
 }
 
-static void renameStart(int i) { g_rename = i; g_renameText = W(g_sketches[i].name); g_edFocus = false; SetFocus(g_wnd); g_dirty = true; }
+static void renameStart(int i) {
+  // the row has to be in the list to be renamed
+  if (!g_search.t.empty()) { updateView(); if (std::find(g_view.begin(), g_view.end(), i) == g_view.end()) g_search.set(L""); }
+  if (i == g_open) g_sideReveal = true;
+  g_rename = i; g_renameBox.banned = L"\\/:*?\"<>|"; g_renameBox.set(W(g_sketches[i].name)); g_edFocus = g_searchFocus = false; SetFocus(g_wnd); g_dirty = true; }
 static void renameCommit() {
   int i = g_rename; g_rename = -1; g_dirty = true;
   if (i < 0 || i >= (int) g_sketches.size() || g_exporting) return;
-  std::string name = U(g_renameText);
+  std::string name = U(g_renameBox.t);
   while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
   SketchInfo s = g_sketches[i];
   if (name.empty() || name == s.name) return;
@@ -675,6 +819,9 @@ static void renameCommit() {
   dropCached(s.folder);   // its DLL lives inside the folder
   if (!MoveFileW(W(noSlash(s.folder)).c_str(), W(noSlash(folder)).c_str())) { consoleAdd("Could not rename " + s.name + " (is the folder open somewhere else?).", C_RED); return; }
   if (stemOf(s.cpp) == s.name) MoveFileW(W(folder + s.name + ".cpp").c_str(), W(folder + name + ".cpp").c_str());
+  if (g_pins.erase(s.name)) g_pins.insert(name);
+  { auto it = g_opened.find(s.name); if (it != g_opened.end()) { uint64_t t = it->second; g_opened.erase(it); g_opened[name] = t; } }
+  saveSidebar();
   if (wasOpen) g_open = -1;
   scanSketches();
   if (wasOpen) for (int k = 0; k < (int) g_sketches.size(); k++) if (g_sketches[k].name == name) { openSketch(k, false); break; }
@@ -703,7 +850,9 @@ static void deleteSketch(int i) {
   if (!shellFileOp(FO_DELETE, s.folder, "", FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)) { consoleAdd("Could not delete " + s.name + ".", C_RED); }
   if (wasOpen) { g_open = -1; g_ed.setText("", false); g_ed.setDiagnostics({}); g_savedVersion = g_ed.version(); g_editorDirty = false; setStatus("", C_DIM); }
   scanSketches();
-  if (wasOpen && !g_sketches.empty()) openSketch(0, false);
+  if (!dirExists(s.folder)) { g_pins.erase(s.name); g_opened.erase(s.name); saveSidebar(); }
+  updateView();
+  if (wasOpen && !g_sketches.empty()) openSketch(g_view.empty() ? 0 : g_view[0], false);
   if (!dirExists(s.folder)) consoleAdd("Moved " + s.name + " to the Recycle Bin.", C_DIM);
 }
 static void sketchMenu(int i) {
@@ -715,6 +864,7 @@ static void sketchMenu(int i) {
     { built ? L"Rebuild and run\tCtrl+R" : L"Build and run\tCtrl+R", [i] { openSketch(i, false); runSketch(AfterBuild::Restart); }, idle },
     { L"Unload", [i, s] { if (i == g_open) { unloadSketch(); setStatus("Stopped", C_DIM); } else dropCached(s.folder); }, idle && built },
     { nullptr },
+    { g_pins.count(s.name) ? L"Unpin" : L"Pin to top", [s] { togglePin(s.name); } },
     { L"Rename\tF2", [i] { renameStart(i); }, idle },
     { L"Duplicate", [i] { duplicateSketch(i); }, idle },
     { L"Delete...", [i] { deleteSketch(i); }, idle },
@@ -724,12 +874,49 @@ static void sketchMenu(int i) {
     { L"Copy path", [s] { copyText(s.cpp); } },
   });
 }
-static void sidebarMenu() {
+static void setSort(int s) { g_sort = s; g_sideScroll = 0; g_sideReveal = true; saveSidebar(); g_dirty = true; }
+static std::vector<MenuItem> sortItems() {
+  return {
+    { L"Sort by name", [] { setSort(SORT_NAME); }, true, g_sort == SORT_NAME },
+    { L"Sort by date modified", [] { setSort(SORT_MODIFIED); }, true, g_sort == SORT_MODIFIED },
+    { L"Sort by last opened", [] { setSort(SORT_OPENED); }, true, g_sort == SORT_OPENED },
+    { L"Sort by date created", [] { setSort(SORT_CREATED); }, true, g_sort == SORT_CREATED },
+    { nullptr },
+    { L"Reverse order", [] { g_sortReverse = !g_sortReverse; setSort(g_sort); }, true, g_sortReverse },
+  };
+}
+static void sortMenu() { popupMenu(sortItems()); }
+static void searchStart() {
+  if (g_exDialog) return;
+  if (g_rename >= 0) renameCommit();
+  g_searchFocus = true; g_edFocus = false; g_conFocus = false; g_searchPick = 0; g_search.a = 0; g_search.c = (int) g_search.t.size(); g_dirty = true;
+}
+static void searchMenu() {
+  bool sel = g_search.lo() != g_search.hi();
   popupMenu({
-    { L"New sketch\tCtrl+N", [] { newSketch(); }, !g_exporting },
-    { L"Refresh list", [] { scanSketches(); }, !g_exporting },
-    { L"Open sketches folder", [] { shellOpen(g_sketchDir); } },
+    { L"Cut\tCtrl+X", [] { g_search.key('X', true, false); }, sel }, { L"Copy\tCtrl+C", [] { g_search.key('C', true, false); }, sel },
+    { L"Paste\tCtrl+V", [] { g_search.key('V', true, false); g_searchPick = 0; }, IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 },
+    { L"Select all\tCtrl+A", [] { g_search.key('A', true, false); }, !g_search.t.empty() },
   });
+}
+// the sketch above or below the open one, in the order shown
+static void stepSketch(int d) {
+  updateView(); if (g_view.empty() || g_exporting) return;
+  int n = (int) g_view.size(), at = -1;
+  for (int i = 0; i < n; i++) if (g_view[i] == g_open) at = i;
+  openSketch(g_view[at < 0 ? 0 : (at + d + n) % n], false);
+}
+static void sidebarMenu() {
+  std::vector<MenuItem> m = {
+    { L"New sketch\tCtrl+N", [] { newSketch(); }, !g_exporting },
+    { L"Find a sketch\tCtrl+P", [] { searchStart(); } },
+    { nullptr },
+  };
+  for (auto& s : sortItems()) m.push_back(s);
+  m.push_back({ nullptr });
+  m.push_back({ L"Refresh list", [] { scanSketches(); }, !g_exporting });
+  m.push_back({ L"Open sketches folder", [] { shellOpen(g_sketchDir); } });
+  popupMenu(m);
 }
 static void togglePlay() {
   if (!g_loaded || g_exporting) return;
@@ -896,43 +1083,128 @@ static void drawTitleBar(float titleH) {
   fillRect({ 0, titleH - 1, (float) g_W, 1 }, C_BORDER);
 }
 
+// the text of a TextBox inside r: caret, selection, mouse, scrolling when it is longer than the box
+static void drawTextBox(TextBox& b, const Rect& r, bool focus) {
+  auto at = [&](int i) { return textW(U(b.t.substr(0, i)), F_UI, 13); };
+  if (focus && (g_drag == DRAG_TEXT || (g_pressed && r.in(g_mx, g_my)))) {
+    int best = 0; float want = g_mx - r.x + b.scroll, d = 1e9f;
+    for (int i = 0; i <= (int) b.t.size(); i++) { float e = std::fabs(at(i) - want); if (e < d) { d = e; best = i; } }
+    if (g_dblclick) { b.a = 0; b.c = (int) b.t.size(); }
+    else { b.c = best; if (g_pressed && !(GetKeyState(VK_SHIFT) < 0)) b.a = best; if (g_pressed) g_drag = DRAG_TEXT; }
+  }
+  float cx = at(b.c), full = at((int) b.t.size());
+  if (cx - b.scroll > r.w - 2 * S) b.scroll = cx - r.w + 2 * S;
+  if (cx - b.scroll < 0) b.scroll = cx;
+  b.scroll = std::max(0.f, std::min(b.scroll, std::max(0.f, full - r.w + 2 * S)));
+  A->clip(r.x, r.y, r.w, r.h);
+  if (focus && b.lo() != b.hi()) { float x0 = at(b.lo()), x1 = at(b.hi()); fillRect({ r.x + x0 - b.scroll, r.y + 3 * S, x1 - x0, r.h - 6 * S }, 0xFF2F4F8F, 2 * S); }
+  label(U(b.t), r.x - b.scroll, r.y + r.h / 2, C_TEXT, F_UI, 13, LEFT, CENTER);
+  if (focus) fillRect({ r.x + cx - b.scroll, r.y + 4 * S, 1.5f * S, r.h - 8 * S }, C_TEXT);
+  A->clip(0, 0, 0, 0);
+}
+static void iconStar(float cx, float cy, float rad, color c) {
+  A->noStroke(); A->fill(c);
+  float px[10], py[10];
+  for (int i = 0; i < 10; i++) { float an = -1.5707963f + i * 0.62831853f, q = i % 2 ? rad * 0.45f : rad; px[i] = cx + std::cos(an) * q; py[i] = cy + std::sin(an) * q; }
+  for (int i = 1; i < 10; i += 2) A->triangle(px[i], py[i], px[(i + 1) % 10], py[(i + 1) % 10], px[(i + 2) % 10], py[(i + 2) % 10]);
+  for (int i = 1; i < 10; i += 2) A->triangle(cx, cy, px[i], py[i], px[(i + 2) % 10], py[(i + 2) % 10]);
+}
+static std::string cutText(const std::string& s, float w, PFont f, float size) {   // "long_na..." when it does not fit
+  if (textW(s, f, size) <= w) return s;
+  std::wstring t = W(s);
+  while (!t.empty() && textW(U(t) + "...", f, size) > w) t.pop_back();
+  return U(t) + "...";
+}
+
 static void drawSidebar(const Rect& r) {
+  updateView();
   fillRect(r, C_PANEL);
   fillRect({ r.r() - 1, r.y, 1, r.h }, C_BORDER);
+  int n = (int) g_view.size();
   label("SKETCHES", r.x + 16 * S, r.y + 22 * S, C_DIM, F_BOLD, 11, LEFT, CENTER);
+  float tw = textW("SKETCHES", F_BOLD, 11);
+  label(g_search.t.empty() ? std::to_string(g_sketches.size()) : std::to_string(n) + " of " + std::to_string(g_sketches.size()), r.x + 23 * S + tw, r.y + 22 * S, C_FAINT, F_UI, 11, LEFT, CENTER);
   Rect fold = { r.r() - 36 * S, r.y + 8 * S, 28 * S, 28 * S };
   if (button(fold, "", 0, C_DIM)) ShellExecuteW(nullptr, L"open", W(g_sketchDir).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   // folder icon
   fillRect({ fold.x + 7 * S, fold.y + 9 * S, 6 * S, 3 * S }, C_DIM, 1 * S);
   fillRect({ fold.x + 7 * S, fold.y + 11 * S, 14 * S, 9 * S }, C_DIM, 1.5f * S);
-  float itemH = 34 * S, top = r.y + 44 * S, bottom = r.b() - 52 * S;
-  float content = g_sketches.size() * itemH;
+  Rect sb = { fold.x - 30 * S, fold.y, 28 * S, 28 * S };
+  if (button(sb, "", 0, C_DIM)) later([] { sortMenu(); });
+  for (int k = 0; k < 3; k++) fillRect({ sb.x + 7 * S, sb.y + (9 + k * 4.5f) * S, (14 - (g_sortReverse ? 2 - k : k) * 4.5f) * S, 2 * S }, g_sort != SORT_NAME || g_sortReverse ? C_ACCENT : C_DIM, 1 * S);
+  // search
+  Rect se = { r.x + 10 * S, r.y + 42 * S, r.w - 20 * S, 28 * S };
+  fillRect(se, g_searchFocus ? C_ACCENT : C_BORDER, 5 * S); fillRect({ se.x + 1, se.y + 1, se.w - 2, se.h - 2 }, C_TITLE, 4 * S);
+  float gx = se.x + 13 * S, gy = se.y + 13 * S;
+  A->noFill(); A->stroke(C_DIM); A->strokeWeight(1.5f * S); A->ellipse(gx, gy, 9 * S, 9 * S); A->line(gx + 3.5f * S, gy + 3.5f * S, gx + 7 * S, gy + 7 * S); A->noStroke();
+  Rect cl = { se.r() - 25 * S, se.y + 3 * S, 22 * S, 22 * S };
+  bool hasText = !g_search.t.empty(), onClear = hasText && cl.in(g_mx, g_my);
+  if (g_pressed && se.in(g_mx, g_my) && !onClear && !g_searchFocus) { g_searchFocus = true; g_edFocus = false; g_searchPick = 0; }
+  if (se.in(g_mx, g_my) && !onClear) g_cursor = LoadCursor(nullptr, IDC_IBEAM);
+  if (g_rclick && se.in(g_mx, g_my)) later([] { g_searchFocus = true; g_edFocus = false; searchMenu(); });
+  if (!hasText && !g_searchFocus) label("Search   Ctrl+P", se.x + 26 * S, se.y + se.h / 2, C_FAINT, F_UI, 12, LEFT, CENTER);
+  else drawTextBox(g_search, { se.x + 26 * S, se.y + 2 * S, se.w - (hasText ? 52 : 32) * S, se.h - 4 * S }, g_searchFocus);
+  if (hasText) {
+    if (button(cl, "", 0, C_DIM, 4)) later([] { g_search.set(L""); g_searchPick = 0; });
+    float x = cl.x + cl.w / 2, y = cl.y + cl.h / 2, q = 3.5f * S;
+    A->stroke(C_DIM); A->strokeWeight(1.5f * S); A->line(x - q, y - q, x + q, y + q); A->line(x - q, y + q, x + q, y - q); A->noStroke();
+  }
+  // the list: pinned sketches first, then a divider
+  float itemH = 34 * S, top = r.y + 78 * S, bottom = r.b() - 52 * S;
+  int pinned = 0; for (int i : g_view) if (g_pins.count(g_sketches[i].name)) pinned++;
+  float gap = pinned && pinned < n ? 9 * S : 0, content = n * itemH + gap;
+  auto rowY = [&](int k) { return k * itemH + (k >= pinned ? gap : 0); };
   if (r.in(g_mx, g_my) && g_wheel != 0) g_sideScroll -= g_wheel * itemH * 3;
+  int show = -1;
+  if (g_sideReveal) { for (int k = 0; k < n; k++) if (g_view[k] == g_open) show = k; g_sideReveal = false; }
+  if (g_pickReveal) { show = g_searchPick; g_pickReveal = false; }
+  if (show >= 0) g_sideScroll = std::max(rowY(show) + itemH - (bottom - top), std::min(g_sideScroll, rowY(show)));
   g_sideScroll = std::max(0.f, std::min(g_sideScroll, std::max(0.f, content - (bottom - top))));
+  bool inList = g_my >= top && g_my < bottom;
   A->clip(r.x, top, r.w, bottom - top);
-  for (int i = 0; i < (int) g_sketches.size(); i++) {
-    Rect it = { r.x + 8 * S, top + i * itemH - g_sideScroll, r.w - 16 * S, itemH - 2 * S };
+  if (gap > 0) fillRect({ r.x + 16 * S, top + pinned * itemH + gap / 2 - 1 - g_sideScroll, r.w - 32 * S, 1 }, C_BORDER);
+  for (int k = 0; k < n; k++) {
+    int i = g_view[k]; const std::string& name = g_sketches[i].name;
+    Rect it = { r.x + 8 * S, top + rowY(k) - g_sideScroll, r.w - 16 * S, itemH - 2 * S };
     if (it.b() < top || it.y > bottom) continue;
-    bool sel = i == g_open;
+    bool sel = i == g_open, pin = g_pins.count(name) > 0, over = inList && it.in(g_mx, g_my) && g_drag == DRAG_NONE;
     if (sel) { fillRect(it, 0xFF1C2D52, 6 * S); fillRect({ it.x, it.y + 7 * S, 3 * S, it.h - 14 * S }, C_ACCENT, 1.5f * S); }
-    bool inside = it.y >= top && it.b() <= bottom + itemH;
-    if (inside && button(it, "", 0, C_TEXT) && !sel) later([i] { openSketch(i, false); });
-    if (inside && g_rclick && it.in(g_mx, g_my) && it.y < bottom) later([i] { sketchMenu(i); });
-    // little document glyph
-    fillRect({ it.x + 10 * S, it.y + it.h / 2 - 7 * S, 11 * S, 14 * S }, sel ? C_ACCENT : C_FAINT, 2 * S);
+    if (g_searchFocus && k == g_searchPick && (hasText || !sel)) fillRect(it, C_HOVER, 6 * S);
+    Rect star = { it.r() - 44 * S, it.y + 5 * S, 22 * S, it.h - 10 * S };
+    if (i != g_rename) {
+      if (over && star.in(g_mx, g_my)) {
+        fillRect(it, C_HOVER, 6 * S); g_cursor = LoadCursor(nullptr, IDC_HAND);
+        if (clicked(star)) later([name] { togglePin(name); });
+      } else if (inList && button(it, "", 0, C_TEXT) && !sel && !star.in(g_downX, g_downY)) later([i] { openSketch(i, false); });
+      if (over && g_rclick) later([i] { sketchMenu(i); });
+    }
+    if (pin) iconStar(it.x + 15.5f * S, it.y + it.h / 2, 7.5f * S, sel ? C_ACCENT : C_DIM);
+    else fillRect({ it.x + 10 * S, it.y + it.h / 2 - 7 * S, 11 * S, 14 * S }, sel ? C_ACCENT : C_FAINT, 2 * S);   // little document glyph
     if (i == g_rename) {
       Rect box = { it.x + 26 * S, it.y + 4 * S, it.w - 32 * S, it.h - 8 * S };
       fillRect(box, C_ACCENT, 4 * S); fillRect({ box.x + 1, box.y + 1, box.w - 2, box.h - 2 }, C_TITLE, 3 * S);
-      std::string t = U(g_renameText);
-      label(t, box.x + 5 * S, it.y + it.h / 2, C_TEXT, F_UI, 13, LEFT, CENTER);
-      fillRect({ box.x + 6 * S + textW(t, F_UI, 13), box.y + 4 * S, 1.5f * S, box.h - 8 * S }, C_TEXT);
-    } else label(g_sketches[i].name, it.x + 30 * S, it.y + it.h / 2, sel ? C_TEXT : 0xFFC8C8C8, sel ? F_BOLD : F_UI, 13, LEFT, CENTER);
+      g_renameRect = box; if (box.in(g_mx, g_my)) g_cursor = LoadCursor(nullptr, IDC_IBEAM);
+      drawTextBox(g_renameBox, { box.x + 6 * S, box.y, box.w - 10 * S, box.h }, true);
+      A->clip(r.x, top, r.w, bottom - top);
+      continue;
+    }
+    std::string ago = g_sort == SORT_NAME ? "" : fmtAgo(sortTime(g_sketches[i]));
+    float right = it.r() - 24 * S;
+    if (over) { iconStar(star.x + star.w / 2, it.y + it.h / 2, 6.5f * S, star.in(g_mx, g_my) ? C_TEXT : pin ? C_ACCENT : C_FAINT); right = star.x; }
+    else if (!ago.empty()) { label(ago, right, it.y + it.h / 2, C_FAINT, F_UI, 11, RIGHT, CENTER); right -= textW(ago, F_UI, 11); }
+    PFont f = sel ? F_BOLD : F_UI;
+    label(cutText(name, right - 6 * S - (it.x + 30 * S), f, 13), it.x + 30 * S, it.y + it.h / 2, sel ? C_TEXT : 0xFFC8C8C8, f, 13, LEFT, CENTER);
     bool built = sel ? g_loaded : g_cache.count(g_sketches[i].folder) > 0;   // green = running here, dim = built and waiting
-    if (built && i != g_rename) { A->noStroke(); A->fill(sel ? C_RUN : 0xFF2C6B39); A->ellipse(it.r() - 14 * S, it.y + it.h / 2, 7 * S, 7 * S); }
+    if (built) { A->noStroke(); A->fill(sel ? C_RUN : 0xFF2C6B39); A->ellipse(it.r() - 14 * S, it.y + it.h / 2, 7 * S, 7 * S); }
+  }
+  if (content > bottom - top) {   // where in the list we are
+    float view = bottom - top, h = std::max(24 * S, view * view / content);
+    fillRect({ r.r() - 5 * S, top + (view - h) * g_sideScroll / (content - view), 3 * S, h }, C_FAINT, 1.5f * S);
   }
   A->clip(0, 0, 0, 0);
   if (g_sketches.empty()) label("No sketches yet", r.x + 16 * S, top + 16 * S, C_FAINT, F_UI, 13, LEFT, CENTER);
-  if (g_rclick && r.in(g_mx, g_my) && (g_my >= top + content - g_sideScroll || g_my < top)) later([] { sidebarMenu(); });
+  else if (!n) label("No sketch with that name", r.x + 16 * S, top + 16 * S, C_FAINT, F_UI, 13, LEFT, CENTER);
+  if (g_rclick && r.in(g_mx, g_my) && !se.in(g_mx, g_my) && (g_my >= top + content - g_sideScroll || !inList)) later([] { sidebarMenu(); });
   Rect nb = { r.x + 10 * S, r.b() - 44 * S, r.w - 20 * S, 34 * S };
   if (button(nb, "", C_PANEL2, C_TEXT)) later([] { newSketch(); });
   label("+  New sketch", nb.x + nb.w / 2, nb.y + nb.h / 2, C_TEXT, F_BOLD, 13, CENTER, CENTER);
@@ -1552,8 +1824,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
       g_mx = g_downX = (float) GET_X_LPARAM(lp); g_my = g_downY = (float) GET_Y_LPARAM(lp);
       g_mdown = true; g_pressed = true; SetCapture(h);
-      if (g_rename >= 0) renameCommit();
-      g_dblclick = m == WM_LBUTTONDBLCLK;
+      if (g_rename >= 0 && !g_renameRect.in(g_mx, g_my)) renameCommit();
+      g_dblclick = m == WM_LBUTTONDBLCLK; g_searchFocus = false;   // drawSidebar gives it back when the click is in the box
       if (g_exDialog) { render(); g_pressed = false; g_dblclick = false; return 0; }
       if (g_showCode && g_ed.contains(g_mx, g_my)) { g_edFocus = true; g_ed.mouseDown(g_mx, g_my, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0); }
       else if (!g_codeHeadRect.in(g_mx, g_my)) g_edFocus = false;
@@ -1567,7 +1839,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONDOWN:
       g_mx = (float) GET_X_LPARAM(lp); g_my = (float) GET_Y_LPARAM(lp);
       if (g_rename >= 0) renameCommit();
-      if (!g_exDialog && g_showCode && g_ed.contains(g_mx, g_my)) { g_edFocus = true; g_ed.rightClick(g_mx, g_my); }
+      if (!g_exDialog && g_showCode && g_ed.contains(g_mx, g_my)) { g_edFocus = true; g_searchFocus = false; g_ed.rightClick(g_mx, g_my); }
       render(); return 0;
     case WM_RBUTTONUP:
       g_mx = (float) GET_X_LPARAM(lp); g_my = (float) GET_Y_LPARAM(lp); g_rclick = true;
@@ -1595,8 +1867,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       if (g_rename >= 0) {
         if (c == 13) renameCommit();
         else if (c == 27) g_rename = -1;
-        else if (c == 8) { if (!g_renameText.empty()) g_renameText.pop_back(); }
-        else if (c >= 32 && c < 0x10000 && !wcschr(L"\\/:*?\"<>|", (wchar_t) c) && g_renameText.size() < 60) g_renameText += (wchar_t) c;
+        else g_renameBox.chr(c);
+        render(); return 0;
+      }
+      if (g_searchFocus) {
+        updateView();
+        if (c == 13) { if (!g_view.empty()) { int i = g_view[g_searchPick]; g_search.set(L""); g_searchFocus = false; openSketch(i, false); g_sideReveal = true; } }
+        else if (c == 27) { if (g_search.t.empty()) g_searchFocus = false; else { g_search.set(L""); g_searchPick = 0; } }
+        else if (c == 8 || c >= 32) { g_search.chr(c); g_searchPick = 0; g_sideScroll = 0; }
         render(); return 0;
       }
       if (g_edFocus && g_showCode && !(GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0)) { g_ed.chr(c); render(); }
@@ -1624,7 +1902,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == VK_END) dlgSeek(g_exOut);
         render(); return 0;
       }
-      if (g_rename >= 0) return 0;                       // the name box gets the keys through WM_CHAR
+      bool shift = GetKeyState(VK_SHIFT) < 0;
+      if (g_rename >= 0) { g_renameBox.key((int) wp, ctrl, shift); render(); return 0; }   // letters, Enter and Esc come through WM_CHAR
+      if (ctrl && wp == 'P') { searchStart(); render(); return 0; }
+      if (ctrl && (wp == VK_NEXT || wp == VK_PRIOR)) { stepSketch(wp == VK_NEXT ? 1 : -1); render(); return 0; }
+      if (g_searchFocus) {
+        if (wp == VK_DOWN || wp == VK_UP) { g_searchPick += wp == VK_DOWN ? 1 : -1; g_pickReveal = true; updateView(); render(); return 0; }
+        if (g_search.key((int) wp, ctrl, shift)) { if (wp == 'V' || wp == 'X' || wp == 'Z' || wp == VK_DELETE) g_searchPick = 0; render(); return 0; }
+        if (!ctrl && wp != VK_F2 && wp != VK_F5 && !(wp == VK_ESCAPE && g_exporting)) { render(); return 0; }
+      }
       if (g_conFocus && ctrl && (wp == 'C' || wp == 'A')) { if (wp == 'C') conCopy(); else conSelectAll(); render(); return 0; }
       if (g_conFocus && wp == VK_ESCAPE && g_conSelA >= 0 && !g_exporting) { g_conSelA = g_conSelB = -1; render(); return 0; }
       if (ctrl && (wp == '0' || wp == VK_NUMPAD0)) setZoom(0);
@@ -1726,7 +2012,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   glSetSwapInterval(1);
   g_ed.init(A, F_CODE, F_UI, g_root + "include\\sketchbox.h");
   g_ed.setScale(S);
-  loadOptions();
+  loadOptions(); loadSidebar();
   scanSketches();
   consoleAdd("Sketchbox ready. Sketches folder: " + g_sketchDir, C_DIM);
   if (quiet) { ShowWindow(g_wnd, SW_SHOWNOACTIVATE); SetWindowPos(g_wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
@@ -1758,6 +2044,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (pendingRun) { pendingRun = false; runSketch(g_afterBuild); }
     builder::Result br;
     if (builder::poll(br)) onBuilt(br);
+    if (!g_playing && now() - g_lastScan > 2) autoScan();
     // watch the open file for edits made in another editor
     if (g_open >= 0 && now() - g_lastWatch > 0.5) {
       g_lastWatch = now();
